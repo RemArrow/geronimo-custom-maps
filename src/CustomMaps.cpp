@@ -11,7 +11,8 @@
 //   Spawn = South, 552, 568
 //   Like = DA_WinterVillage             ; a game mission to borrow the thumbnail and tactical map picture from
 //   Ambience = /Game/Audio/Ambient/Villages/Winter_Map, 1.0   ; optional: a sound looped in the map (volume)
-//   Reverb = /Game/Developers/Meat/Resonance/Maps/Winter/R_WV_Outdoor   ; optional: Resonance reverb preset (gunshot echo)
+//   Console = r.PSOPrecache.Components 0   ; optional, any number: a console setting while this map is loaded
+//   Reverb = /Game/Developers/Meat/Resonance/Maps/Winter/R_WV_Outdoor   ; no effect (see README): reverb belongs in the map
 //   ReverbZone = /Game/Developers/Meat/Resonance/Maps/Winter/R_WV_IndoorConcrete, 8660, 6478, -704, 9781, 7533, -284
 //                                       ; optional, any number: another preset inside a box (min x y z, max x y z, cm)
 //
@@ -25,6 +26,7 @@
 #include <GML/GML.hpp>
 #include <windows.h>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -32,7 +34,7 @@
 
 using namespace gml;
 
-#define CUSTOMMAPS_VERSION "0.3.0"
+#define CUSTOMMAPS_VERSION "0.4.0"
 GML_PLUGIN("com.remarrow.custommaps", "Custom Maps", CUSTOMMAPS_VERSION);
 
 struct Spawn { std::string name; double x = 0, y = 0; };
@@ -43,6 +45,7 @@ struct MapDef {
     float ambienceVolume = 1.0f;
     std::vector<Spawn> spawns;
     std::vector<ReverbZone> zones;
+    std::vector<std::string> console;  // "Console = <cvar> <value>": set while this map is loaded
 };
 
 // a bare package path gets its object name: /Game/A/B -> /Game/A/B.B
@@ -93,6 +96,7 @@ static void FindMaps() {
                 m.ambience = ObjectPath(m.ambience);
             }
             else if (k == "Reverb") m.reverb = ObjectPath(v);
+            else if (k == "Console") { if (!v.empty()) m.console.push_back(v); }
             else if (k == "ReverbZone") {  // preset, minX, minY, minZ, maxX, maxY, maxZ (world cm)
                 ReverbZone z;
                 std::stringstream ss(v);
@@ -330,10 +334,86 @@ static void KeepReverb(float dt) {
     UseReverb(*want);
 }
 
+// ---- console settings while a custom map is loaded
+// "Console = <cvar> <value>" lines are set before the map loads (hooked TravelTo, the mission menu's travel) and
+// again when it begins (clients joining a host don't call TravelTo), and the old values come back when any other
+// map begins. Myrne: no PSO precaching for placed components (its 10,000 objects each queue pipeline compiles, and
+// the engine crashed finishing those tasks) and proxies created without waiting for their PSO.
+static const MapDef* s_cvarMap = nullptr;
+static std::vector<std::pair<std::string, float>> s_cvarOld;
+
+static std::wstring Wide(const std::string& s) { return std::wstring(s.begin(), s.end()); }
+
+static void ConsoleCmd(const std::string& cmd) {
+    Params p(Lib("KismetSystemLibrary"), "ExecuteConsoleCommand");
+    p.SetObj("WorldContextObject", Object(API->WorldContext())).SetString("Command", Wide(cmd)).Call();
+}
+
+static float CvarValue(const std::string& name) {
+    Params p(Lib("KismetSystemLibrary"), "GetConsoleVariableFloatValue");
+    p.SetString("VariableName", Wide(name));
+    return p.Call() ? p.Return<float>() : 0.0f;
+}
+
+static void RestoreConsole() {
+    if (!s_cvarMap) return;
+    for (auto& [name, old] : s_cvarOld) ConsoleCmd(std::format("{} {}", name, old));
+    Log("{}: console settings restored ({})", s_cvarMap->name, s_cvarOld.size());
+    s_cvarOld.clear();
+    s_cvarMap = nullptr;
+}
+
+static void ApplyConsole(const MapDef& m) {
+    if (s_cvarMap == &m) return;
+    RestoreConsole();
+    if (m.console.empty()) return;
+    for (auto& c : m.console) {
+        std::string name = c.substr(0, c.find(' '));
+        float old = CvarValue(name);
+        s_cvarOld.emplace_back(name, old);
+        ConsoleCmd(c);
+        Log("{}: {} (was {}, now {})", m.name, c, old, CvarValue(name));
+    }
+    s_cvarMap = &m;
+}
+
+static const MapDef* MapForLevel(const std::string& level) {
+    for (auto& m : s_maps)
+        if (level == m.level || level.rfind(m.level + ".", 0) == 0) return &m;
+    return nullptr;
+}
+
 GML_AWAKE() {
     FindMaps();
     Hook("BP_GameInstance_C:GetItems", [](Object, GUFunction*, void*) { AddMaps(); return false; });  // before: the PvP plugin adds its mode after
-    On(GML_EVENT_WORLD_BEGIN_PLAY, [](void* gm) { AddMaps(); StartAmbience((GUObject*)gm); StartReverb((GUObject*)gm); });
+    // before the travel: the map's settings must be in place while it loads. The mission menu picks the mission
+    // with SelectMission (its MissionData names the level); the travel itself doesn't always go through TravelTo.
+    Hook("BP_GameInstance_C:SelectMission", [](Object, GUFunction* fn, void* params) {
+        GFProperty* mp = API->FindProperty((GUStruct*)fn, "MissionData");
+        GML_PropInfo mi{};
+        if (!mp || !API->GetPropertyInfo(mp, &mi) || !params) return false;
+        Object mission(*(GUObject**)((uint8_t*)params + mi.offset));
+        if (!mission) return false;
+        std::string level = NameStr(mission.Get<uint64_t>("LevelName"));
+        if (const MapDef* m = MapForLevel(level)) ApplyConsole(*m); else RestoreConsole();
+        return false;
+    });
+    Hook("BP_GameModeBase_C:TravelTo", [](Object, GUFunction* fn, void* params) {
+        GFProperty* lp = API->FindProperty((GUStruct*)fn, "LevelName");
+        GML_PropInfo li{};
+        if (!lp || !API->GetPropertyInfo(lp, &li) || !params) return false;
+        auto* s = (GML_FString*)((uint8_t*)params + li.offset);
+        std::string level;
+        if (s->Data) for (const wchar_t* w = (const wchar_t*)s->Data; *w; w++) level += (char)*w;
+        if (const MapDef* m = MapForLevel(level)) ApplyConsole(*m); else RestoreConsole();
+        return false;
+    });
+    On(GML_EVENT_WORLD_BEGIN_PLAY, [](void* gm) {
+        AddMaps();
+        if (const MapDef* m = MapForLevel(Object((GUObject*)gm).Path())) ApplyConsole(*m); else RestoreConsole();
+        StartAmbience((GUObject*)gm);
+        StartReverb((GUObject*)gm);
+    });
     On(GML_EVENT_TICK, [](void* d) { float dt = d ? *(float*)d : 0.0f; KeepAmbience(dt); KeepReverb(dt); });
     Log("Custom Maps {} - {} map(s) in {}", CUSTOMMAPS_VERSION, s_maps.size(), ModsDir().string());
     return 0;

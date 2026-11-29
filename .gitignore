@@ -1,1 +1,4 @@
 build/
+release_*.log
+host/bin/
+host/obj/

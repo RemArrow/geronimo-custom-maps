@@ -35,6 +35,7 @@ Spawn = North, 520, 120       ; a spawn players can pick: name (= the PlayerStar
 Spawn = South, 520, 560
 Like = DA_WinterVillage       ; a game mission to borrow the thumbnail and tactical map picture from
 Ambience = /Game/Audio/Ambient/Villages/Winter_Map, 1.0   ; optional: a sound looped in the map, and its volume
+Console = r.PSOPrecaching 0     ; optional, any number (0.4.0): a console setting while this map is loaded
 ```
 
 - **Ambience:** the game's own maps place their ambience in the level. `Ambience` names a sound, either the
@@ -49,6 +50,9 @@ Ambience = /Game/Audio/Ambient/Villages/Winter_Map, 1.0   ; optional: a sound lo
   bunkers brick and concrete, gain 1.25.
   The `Reverb` and `ReverbZone` lines added in 0.3.0 have no effect, so don't use them: the engine doesn't apply a
   global preset while another one is active.
+- **Console settings** (0.4.0): each `Console = <variable> <value>` line is set before the map loads (when the
+  mission is picked or the travel starts) and again when it begins (players joining a host), and the old values come
+  back when any other map begins. Only settings the engine lets you change at runtime take effect.
 - **Footsteps and bullet hits** go by the surface type of what is hit. Give the map's colliders physical materials
   with the game's surface numbers (Concrete 10, Glass 14, Metal 15, Softwood 26, Dirt 30): copy the game's
   `PhysicalSurfaces` list into the project's `DefaultEngine.ini`.
